@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING
 
 import torch
@@ -26,12 +27,14 @@ if TYPE_CHECKING or _transformers_available:
     from transformers.masking_utils import create_causal_mask
     from transformers.modeling_layers import GradientCheckpointingLayer
     from transformers.modeling_outputs import BaseModelOutputWithPast
+    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
     from transformers.models.gemma.modeling_gemma import (
         GemmaAttention,
         GemmaConfig,
         GemmaForCausalLM,
         GemmaMLP,
         GemmaModel,
+        repeat_kv,
     )
     from transformers.models.paligemma.modeling_paligemma import (
         PaliGemmaForConditionalGeneration,
@@ -49,6 +52,8 @@ else:
     GradientCheckpointingLayer = None
     BaseModelOutputWithPast = None
     create_causal_mask = None
+    ALL_ATTENTION_FUNCTIONS = None
+    repeat_kv = None
 
 
 def _gated_residual(
@@ -352,6 +357,133 @@ class PaliGemmaForConditionalGenerationWithPiGemma(PaliGemmaForConditionalGenera
         return self.model.language_model
 
 
+# ── flex_attention integration ────────────────────────────────────────────────
+
+PI0_FLEX_ATTN_KEY = "pi0_flex"
+
+_flex_available = False
+try:
+    from torch.nn.attention.flex_attention import (
+        create_block_mask as _create_block_mask,
+        flex_attention as _flex_attention,
+    )
+
+    _flex_available = True
+except ImportError:
+    _flex_attention = None
+    _create_block_mask = None
+
+_compiled_flex_attention = None
+
+
+def _get_compiled_flex():
+    global _compiled_flex_attention
+    if _compiled_flex_attention is None and _flex_available:
+        _compiled_flex_attention = torch.compile(_flex_attention)
+    return _compiled_flex_attention
+
+
+def make_flex_block_mask(
+    att_2d_masks: torch.Tensor,
+    Q_LEN: int | None = None,
+    KV_LEN: int | None = None,
+) -> object:
+    """Convert a [B, Q, KV] boolean attention mask to a flex_attention BlockMask.
+
+    The BlockMask encodes block-level sparsity so the Triton kernel can skip
+    entirely-masked blocks.  ``Q_LEN`` / ``KV_LEN`` default to the mask dims.
+    """
+    B = att_2d_masks.shape[0]
+    if Q_LEN is None:
+        Q_LEN = att_2d_masks.shape[1]
+    if KV_LEN is None:
+        KV_LEN = att_2d_masks.shape[2]
+
+    def mask_mod(b, h, q_idx, kv_idx):
+        return att_2d_masks[b, q_idx, kv_idx]
+
+    return _create_block_mask(
+        mask_mod, B=B, H=None, Q_LEN=Q_LEN, KV_LEN=KV_LEN, device=att_2d_masks.device
+    )
+
+
+def pi0_flex_attention_forward(
+    module: nn.Module,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    scaling: float,
+    dropout: float = 0.0,
+    **kwargs,
+):
+    """Drop-in replacement for ``eager_attention_forward`` that uses flex_attention.
+
+    Retrieves a pre-computed ``BlockMask`` from ``module.config._flex_block_mask``
+    (set by the caller before the model forward pass) and calls the compiled
+    ``flex_attention`` kernel with GQA support.
+
+    Falls back to eager if the compiled kernel is unavailable (e.g. head_dim
+    exceeds shared-memory limits on certain GPUs).
+    """
+    block_mask = getattr(module.config, "_flex_block_mask", None)
+    compiled_flex = _get_compiled_flex()
+
+    if block_mask is None or compiled_flex is None:
+        key_states = repeat_kv(key, module.num_key_value_groups)
+        value_states = repeat_kv(value, module.num_key_value_groups)
+        attn_weights = torch.matmul(query, key_states.transpose(2, 3)) * scaling
+        if attention_mask is not None:
+            attn_weights = attn_weights + attention_mask
+        attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query.dtype)
+        attn_output = torch.matmul(attn_weights, value_states)
+        return attn_output.transpose(1, 2).contiguous(), attn_weights
+
+    logger = logging.getLogger(__name__)
+
+    enable_gqa = query.shape[1] != key.shape[1]
+    seq_len = query.shape[2]
+    logger.debug(
+        "pi0_flex: q=%s k=%s gqa=%s seq_len=%d",
+        query.shape, key.shape, enable_gqa, seq_len,
+    )
+
+    try:
+        attn_output = compiled_flex(
+            query, key, value,
+            block_mask=block_mask,
+            enable_gqa=enable_gqa,
+            scale=scaling,
+            kernel_options={"FORCE_USE_FLEX_ATTENTION": True},
+        )
+    except Exception:
+        logger.warning(
+            "flex_attention kernel failed — falling back to eager. "
+            "This can happen when head_dim exceeds GPU shared-memory limits.",
+            exc_info=True,
+        )
+        key_states = repeat_kv(key, module.num_key_value_groups)
+        value_states = repeat_kv(value, module.num_key_value_groups)
+        attn_weights = torch.matmul(query, key_states.transpose(2, 3)) * scaling
+        if attention_mask is not None:
+            attn_weights = attn_weights + attention_mask
+        attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query.dtype)
+        attn_output = torch.matmul(attn_weights, value_states)
+        return attn_output.transpose(1, 2).contiguous(), attn_weights
+
+    return attn_output.transpose(1, 2).contiguous(), None
+
+
+def register_pi0_flex_attention():
+    """Register the pi0_flex attention function in HF's global dispatch table."""
+    if ALL_ATTENTION_FUNCTIONS is not None and PI0_FLEX_ATTN_KEY not in ALL_ATTENTION_FUNCTIONS:
+        ALL_ATTENTION_FUNCTIONS[PI0_FLEX_ATTN_KEY] = pi0_flex_attention_forward
+
+
+if _transformers_available:
+    register_pi0_flex_attention()
+
+
 __all__ = [
     "PiGemmaModel",
     "PiGemmaForCausalLM",
@@ -360,4 +492,8 @@ __all__ = [
     "layernorm_forward",
     "PaliGemmaModelWithPiGemma",
     "PaliGemmaForConditionalGenerationWithPiGemma",
+    "PI0_FLEX_ATTN_KEY",
+    "make_flex_block_mask",
+    "pi0_flex_attention_forward",
+    "register_pi0_flex_attention",
 ]

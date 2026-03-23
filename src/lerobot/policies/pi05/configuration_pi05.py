@@ -71,6 +71,9 @@ class PI05Config(PreTrainedConfig):
         }
     )
 
+    # Attention backend
+    use_flex_attention: bool = False  # Use flex_attention for inference (fused Triton kernel)
+
     # Training settings
     gradient_checkpointing: bool = False  # Enable gradient checkpointing for memory optimization
     compile_model: bool = False  # Whether to use torch.compile for model optimization

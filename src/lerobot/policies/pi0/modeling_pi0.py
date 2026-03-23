@@ -34,10 +34,12 @@ if TYPE_CHECKING or _transformers_available:
     from transformers.models.gemma import modeling_gemma
 
     from lerobot.policies.pi_gemma import (
+        PI0_FLEX_ATTN_KEY,
         PaliGemmaForConditionalGenerationWithPiGemma,
         PiGemmaForCausalLM,
         _gated_residual,
         layernorm_forward,
+        make_flex_block_mask,
     )
 else:
     CONFIG_MAPPING = None
@@ -46,6 +48,8 @@ else:
     _gated_residual = None
     layernorm_forward = None
     PaliGemmaForConditionalGenerationWithPiGemma = None
+    PI0_FLEX_ATTN_KEY = None
+    make_flex_block_mask = None
 
 
 from lerobot.configs.policies import PreTrainedConfig
@@ -841,7 +845,12 @@ class PI0Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
 
         prefix_att_2d_masks_4d = self._prepare_attention_masks_4d(prefix_att_2d_masks)
-        self.paligemma_with_expert.paligemma.model.language_model.config._attn_implementation = "eager"  # noqa: SLF001
+        vlm_config = self.paligemma_with_expert.paligemma.model.language_model.config
+        if self.config.use_flex_attention:
+            vlm_config._flex_block_mask = make_flex_block_mask(prefix_att_2d_masks)  # noqa: SLF001
+            vlm_config._attn_implementation = PI0_FLEX_ATTN_KEY  # noqa: SLF001
+        else:
+            vlm_config._attn_implementation = "eager"  # noqa: SLF001
 
         _, past_key_values = self.paligemma_with_expert.forward(
             attention_mask=prefix_att_2d_masks_4d,
@@ -913,7 +922,15 @@ class PI0Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         position_ids = prefix_offsets + torch.cumsum(suffix_pad_masks, dim=1) - 1
 
         full_att_2d_masks_4d = self._prepare_attention_masks_4d(full_att_2d_masks)
-        self.paligemma_with_expert.gemma_expert.model.config._attn_implementation = "eager"  # noqa: SLF001
+        expert_config = self.paligemma_with_expert.gemma_expert.model.config
+        if self.config.use_flex_attention:
+            expert_config._attn_implementation = PI0_FLEX_ATTN_KEY  # noqa: SLF001
+            expert_config._flex_block_mask = make_flex_block_mask(  # noqa: SLF001
+                full_att_2d_masks, Q_LEN=suffix_len, KV_LEN=prefix_len + suffix_len
+            )
+        else:
+            full_att_2d_masks_4d = self._prepare_attention_masks_4d(full_att_2d_masks)
+            expert_config._attn_implementation = "eager"  # noqa: SLF001
 
         past_key_values = copy.deepcopy(past_key_values)
         outputs_embeds, _ = self.paligemma_with_expert.forward(
